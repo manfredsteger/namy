@@ -298,10 +298,9 @@ export function UploadModal({ files, onClose, tmdbApiKeySet }: UploadModalProps)
       }
 
       // Does this file belong on this server at all?
-      const kind: MatchResult['kind'] = isAudioPath(f.newPath) ? 'music' : isEpisodePath(f.newPath) ? 'episode' : 'movie';
+      const kind: MatchResult['kind'] = isEpisodePath(f.newPath) ? 'episode' : 'movie';   // music returned above
       let mediaMismatch: MatchResult['mediaMismatch'] = null;
-      if (kind === 'music' && selectedRemote.mediaType !== 'music') mediaMismatch = 'kind';
-      else if (selectedRemote.mediaType === 'series' && kind === 'movie') mediaMismatch = 'kind';
+      if (selectedRemote.mediaType === 'series' && kind === 'movie') mediaMismatch = 'kind';
       else if (selectedRemote.mediaType === 'movies' && kind === 'episode') mediaMismatch = 'kind';
       else if (pickedMediaType === 'movie' && selectedRemote.mediaType === 'series') mediaMismatch = 'tmdb';
       else if (pickedMediaType === 'tv' && selectedRemote.mediaType === 'movies') mediaMismatch = 'tmdb';

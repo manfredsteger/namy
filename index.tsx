@@ -1,6 +1,7 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
+import './index.css';
 import { TranslationProvider } from './hooks/useTranslation';
 
 const rootElement = document.getElementById('root');

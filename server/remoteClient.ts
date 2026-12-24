@@ -65,7 +65,7 @@ export class SftpRemoteClient implements IRemoteClient {
   }
 
   async uploadStream(readStream: NodeJS.ReadableStream, destPath: string) {
-    await this.client.put(readStream, destPath);
+    await this.client.put(readStream as Readable, destPath);
   }
 }
 

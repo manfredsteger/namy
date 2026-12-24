@@ -51,7 +51,7 @@ return parts.join('/');
       model: 'gemini-2.5-flash',
       contents: fullPrompt,
     });
-    return response.text.trim();
+    return (response.text ?? '').trim();
   } catch (error) {
     console.error("Error calling Gemini API:", error);
     throw new Error("Failed to generate script from AI. Please check your API key and network connection.");

@@ -1,3 +1,9 @@
 node_modules
 dist
+server/dist
 .git
+# Credentials: mounted at runtime, must never end up in an image layer
+data
+.env*
+*.log
+.DS_Store

@@ -442,13 +442,13 @@ export async function readEmbeddedTags(blob: Blob): Promise<EmbeddedTags | null>
     const year = c.year ? String(c.year) : (c.date || '').match(/(19|20)\d{2}/)?.[0] || '';
     return {
       artist: c.artist || (c.artists && c.artists[0]) || '',
-      albumArtist: c.albumartist || '',
+      albumArtist: c.albumArtist || '',
       album: c.album || '',
       title: c.title || '',
-      track: c.track?.no ?? undefined,
-      trackTotal: c.track?.of ?? undefined,
-      disc: c.disk?.no ?? undefined,
-      discTotal: c.disk?.of ?? undefined,
+      track: c.trackNumber,
+      trackTotal: c.trackTotal,
+      disc: c.discNumber,
+      discTotal: c.discTotal,
       year,
     };
   } catch {
