@@ -7,6 +7,9 @@ import fs from 'fs/promises';
 import { initDataDir } from './remotesManager';
 import { getRemotes, getRemote, addRemote, updateRemote, deleteRemote, RemoteConfig } from './remotesManager';
 import { createRemoteClient } from './remoteClient';
+import { fetchAniworldSeasons } from './aniworld';
+import { isVideoFile, VideoFile } from './existing';
+import { buildSeasonMap, libraryNumbering, SeasonMap, TargetSeason } from './seasonMap';
 
 const router = express.Router();
 
@@ -209,6 +212,81 @@ router.get('/tmdb/search', async (req, res) => {
   }
 });
 
+// Season numbering: AniWorld counts seasons differently than TMDB (which Jellyfin follows).
+// Returns how to convert each AniWorld season and which numbering the library already uses.
+const seasonMapCache = new Map<string, { timestamp: number; data: { target: TargetSeason[]; map: SeasonMap } }>();
+
+async function loadSeasonMap(tmdbId: string, title: string, apiKey: string) {
+  const cacheKey = `${tmdbId}|${title}`;
+  const cached = seasonMapCache.get(cacheKey);
+  if (cached && Date.now() - cached.timestamp < 30 * 60000) return cached.data;
+
+  const tmdb = async (path: string, lang = 'de-DE'): Promise<any> => {
+    const r = await fetch(`https://api.themoviedb.org/3/tv/${tmdbId}${path}?api_key=${apiKey}&language=${lang}`);
+    if (!r.ok) throw new Error(`TMDB HTTP ${r.status}`);
+    return r.json();
+  };
+  const [de, en] = await Promise.all([tmdb(''), tmdb('', 'en-US')]);
+  const target: TargetSeason[] = (de.seasons || [])
+    .filter((s: any) => s.season_number > 0)
+    .map((s: any) => ({ season: s.season_number, count: s.episode_count || 0 }));
+
+  const source = await fetchAniworldSeasons([title, en.name, de.name, de.original_name].filter(Boolean));
+  let map: SeasonMap = {};
+  if (source) {
+    for (const s of target) {
+      s.airDates = ((await tmdb(`/season/${s.season}`)).episodes || []).map((e: any) => e.air_date || null);
+    }
+    map = buildSeasonMap(source, target);
+  }
+  const data = { target: target.map(({ season, count }) => ({ season, count })), map };
+  seasonMapCache.set(cacheKey, { timestamp: Date.now(), data });
+  return data;
+}
+
+router.post('/remotes/:id/season-map', async (req, res) => {
+  const tmdbId = String(req.body?.tmdbId || '');
+  const title = String(req.body?.title || '').trim();
+  const folderName = req.body?.folderName ? String(req.body.folderName) : '';
+  if (!/^\d+$/.test(tmdbId)) return res.status(400).json({ message: 'Numeric TMDB ID required' });
+  if (folderName && (folderName.includes('/') || folderName.includes('\\') || folderName === '..')) {
+    return res.status(400).json({ message: 'Invalid folder name' });
+  }
+  const remote = await getRemote(req.params.id);
+  if (!remote) return res.status(404).json({ message: 'Remote not found' });
+  const { tmdbApiKey } = await getSettings();
+  if (!tmdbApiKey) return res.status(400).json({ message: 'TMDB API key not configured' });
+
+  try {
+    const { target, map } = await loadSeasonMap(tmdbId, title, tmdbApiKey);
+    // Nothing to convert: no need to look at the server at all.
+    if (!Object.keys(map).length) return res.json({ map, numbering: 'target' });
+
+    // Highest episode per season folder that is already on the server.
+    const have = new Map<number, number>();
+    if (folderName) {
+      const client = createRemoteClient(remote);
+      await client.connect();
+      try {
+        const base = `${remote.basePath || ''}/${folderName}`;
+        for (const dir of await client.list(base)) {
+          const season = dir.isDirectory && dir.name.match(/^(?:season|staffel)\s*(\d+)$/i);
+          if (!season) continue;
+          for (const f of await client.list(`${base}/${dir.name}`)) {
+            const ep = !f.isDirectory && f.name.match(/S\d+[\s._-]*E(\d+)/i);
+            if (ep) have.set(Number(season[1]), Math.max(have.get(Number(season[1])) || 0, Number(ep[1])));
+          }
+        }
+      } finally {
+        await client.disconnect();
+      }
+    }
+    res.json({ map, numbering: libraryNumbering(have, target) });
+  } catch (err: any) {
+    res.status(502).json({ message: 'Error checking season numbering: ' + err.message });
+  }
+});
+
 router.get('/remotes', async (req, res) => {
   try {
     const remotes = await getRemotes();
@@ -309,6 +387,43 @@ router.post('/remotes/:id/exists', async (req, res) => {
     res.json(result);
   } catch (err: any) {
     res.status(500).json({ message: 'Error checking existence: ' + err.message });
+  }
+});
+
+// Videos already on the server, per library folder ('' = loose files in the library root).
+// Read-only and never cached: the answer decides whether something is uploaded twice.
+router.post('/remotes/:id/videos', async (req, res) => {
+  const folders: unknown = req.body?.folders;
+  if (!Array.isArray(folders) || folders.some(f => typeof f !== 'string' || /[\\/\r\n]/.test(f) || f === '.' || f === '..')) {
+    return res.status(400).json({ message: 'Invalid folder list' });
+  }
+  const remote = await getRemote(req.params.id);
+  if (!remote) return res.status(404).json({ message: 'Remote not found' });
+
+  const client = createRemoteClient(remote);
+  try {
+    await client.connect();
+    const result: Record<string, VideoFile[]> = {};
+    for (const folder of folders as string[]) {
+      const base = `${remote.basePath || ''}/${folder}`;
+      const videos: VideoFile[] = [];
+      const add = (items: { name: string; isDirectory: boolean; size: number }[], prefix: string) => {
+        for (const f of items) if (!f.isDirectory && isVideoFile(f.name)) videos.push({ path: prefix + f.name, size: f.size });
+      };
+      const items = await client.list(base);
+      add(items, folder ? `${folder}/` : '');
+      if (folder && remote.mediaType === 'series') {
+        for (const dir of items) {
+          if (dir.isDirectory && !dir.name.startsWith('.')) add(await client.list(`${base}/${dir.name}`), `${folder}/${dir.name}/`);
+        }
+      }
+      result[folder] = videos;
+    }
+    res.json(result);
+  } catch (err: any) {
+    res.status(502).json({ message: 'Error listing videos: ' + err.message });
+  } finally {
+    await client.disconnect().catch(() => {});
   }
 });
 

@@ -3,7 +3,12 @@ import { useTranslation } from '../hooks/useTranslation';
 import { ProcessedFile, RemoteConfig, ScanResult } from '../types';
 import { TmdbSearchDropdown } from './TmdbSearchDropdown';
 import { isAudioPath } from '../services/audioMetadata';
+import { convertEpisode, SeasonMap } from '../server/seasonMap';
+import { ExistingState, compareTitles, findExisting, titleOfPath, VideoFile } from '../server/existing';
 import { Upload, X, CheckCircle, AlertTriangle, HelpCircle, ChevronDown, Play, StopCircle, RefreshCw } from 'lucide-react';
+
+const formatSize = (bytes: number) =>
+  bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`;
 
 // Simple Levenshtein distance
 function levenshtein(a: string, b: string): number {
@@ -29,6 +34,15 @@ function levenshtein(a: string, b: string): number {
 function isEpisodePath(p: string): boolean {
   return /S\d{1,3}[\s._-]?E\d{1,4}/i.test(p) || /(^|\/)Season\s*\d+\//i.test(p);
 }
+
+// Season numbering of one series on the selected server (POST /remotes/:id/season-map).
+interface SeasonInfo {
+  map: SeasonMap;
+  numbering: 'source' | 'target';
+}
+
+const epCode = (season: number, episode: number) =>
+  `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`;
 
 // Jellyfin builds its music library from the folder tree: a loose "Artist - Title.m4a"
 // in the library root shows up without an artist. If the recipe produced a bare file
@@ -68,6 +82,9 @@ interface MatchResult {
   mediaMismatch: 'kind' | 'tmdb' | null;
   seriesTitle?: string;
   providerId?: string;
+  tmdbId?: string;
+  folderName?: string;          // existing series folder on the server
+  seasonChange?: { from: string; to: string; applied: boolean };
   selected: boolean;
   status: 'pending' | 'uploading' | 'success' | 'error' | 'conflict' | 'skipped';
   progress: number;
@@ -91,18 +108,27 @@ export function UploadModal({ files, onClose, tmdbApiKeySet }: UploadModalProps)
   const [remotes, setRemotes] = useState<RemoteConfig[]>([]);
   const [selectedRemoteId, setSelectedRemoteId] = useState<string>('');
   const [library, setLibrary] = useState<ScanResult[]>([]);
+  // Which server `library` belongs to; without a successful scan nothing may be called "missing".
+  const [scanned, setScanned] = useState<{ id: string; ok: boolean } | null>(null);
+  // Videos already on the server, keyed "<remote id>|<folder>" ('' = library root)
+  const [videos, setVideos] = useState<Record<string, VideoFile[] | 'pending' | 'failed'>>({});
   const [isScanning, setIsScanning] = useState(false);
   const [matches, setMatches] = useState<MatchResult[]>([]);
   const [isUploading, setIsUploading] = useState(false);
   const [manualIds, setManualIds] = useState<Record<string, { id: string, title?: string, year?: string | null, mediaType?: string } | string>>({});
   // TMDB auto-lookup per title: 'pending' | 'none' | a hit (auto-applied or offered as a suggestion)
   const [autoLookup, setAutoLookup] = useState<Record<string, 'pending' | 'none' | { id: number, title: string, year: string | null, mediaType?: string, applied: boolean }>>({});
+  // AniWorld -> TMDB season numbering per TMDB ID, plus the user's own choice per series
+  const [seasonInfo, setSeasonInfo] = useState<Record<string, SeasonInfo | 'pending' | 'failed'>>({});
+  const [convertChoice, setConvertChoice] = useState<Record<string, boolean>>({});
   const [customPaths, setCustomPaths] = useState<Record<string, string>>({});
   const [uploadStats, setUploadStats] = useState({ total: 0, done: 0, error: 0, skipped: 0 });
   // Titles already sent to TMDB. A ref, not state: writing state here would re-run the effect
   // that owns the request and abort it before the answer arrives.
   const lookupRequested = useRef<Set<string>>(new Set());
   const alive = useRef(true);
+  const currentRemote = useRef('');
+  currentRemote.current = selectedRemoteId;
   useEffect(() => () => { alive.current = false; }, []);
 
   useEffect(() => {
@@ -132,12 +158,18 @@ export function UploadModal({ files, onClose, tmdbApiKeySet }: UploadModalProps)
   const scanRemote = async (id: string) => {
     setIsScanning(true);
     setLibrary([]);      // drop the previous server's library first, never match against it
+    setScanned(null);
+    setVideos({});
     setAutoLookup({});
+    setSeasonInfo({});
+    setConvertChoice({});
     lookupRequested.current.clear();
+    let ok = false;
     try {
       const res = await fetch(`/api/remotes/${id}/scan`, { method: 'POST' });
       if (res.ok) {
         const data = await res.json();
+        ok = true;
         // Ignore a late answer for a server that is no longer selected.
         setSelectedRemoteId(current => {
           if (current === id) setLibrary(data);
@@ -147,6 +179,7 @@ export function UploadModal({ files, onClose, tmdbApiKeySet }: UploadModalProps)
     } catch (e) {
       console.error(e);
     } finally {
+      if (currentRemote.current === id) setScanned({ id, ok });
       setIsScanning(false);
     }
   };
@@ -159,7 +192,7 @@ export function UploadModal({ files, onClose, tmdbApiKeySet }: UploadModalProps)
     // Calculate matches
     const newMatches: MatchResult[] = files.filter(f => !f.isDirectory).map(f => {
       const parts = f.newPath.split('/');
-      const name = parts[parts.length - 1] || f.newPath;
+      let name = parts[parts.length - 1] || f.newPath;
 
       // Music is identified by tags, not by TMDB, and the recipe has already built
       // the whole relative path - upload it exactly as the preview shows it.
@@ -192,7 +225,7 @@ export function UploadModal({ files, onClose, tmdbApiKeySet }: UploadModalProps)
       let imdbId = imdbMatch ? imdbMatch[1] : null;
       
       const seasonMatch = name.match(/S(\d+)E\d+/i);
-      const seasonNum = seasonMatch ? parseInt(seasonMatch[1], 10) : null;
+      let seasonNum = seasonMatch ? parseInt(seasonMatch[1], 10) : null;
       
       let title = folderNamePart.replace(/\[tmdbid-.*?\]/gi, '').replace(/\[imdbid-.*?\]/gi, '').replace(/\(\d{4}\)/g, '');
       if (seasonMatch && title.includes(seasonMatch[0])) {
@@ -273,12 +306,30 @@ export function UploadModal({ files, onClose, tmdbApiKeySet }: UploadModalProps)
       else if (pickedMediaType === 'movie' && selectedRemote.mediaType === 'series') mediaMismatch = 'tmdb';
       else if (pickedMediaType === 'tv' && selectedRemote.mediaType === 'movies') mediaMismatch = 'tmdb';
       
+      // Files are numbered the way AniWorld counts; Jellyfin expects TMDB's numbering.
+      // Double episodes (S01E01E02) are left alone.
+      const seriesTmdbId = tmdbId || libItem?.tmdbId || undefined;
+      const info = seriesTmdbId ? seasonInfo[seriesTmdbId] : undefined;
+      let seasonChange: MatchResult['seasonChange'];
+      const epMatch = name.match(/S(\d+)E(\d+)(?![\s._-]*E\d)/i);
+      if (epMatch && kind === 'episode' && info && typeof info === 'object') {
+        const to = convertEpisode(info.map[Number(epMatch[1])], Number(epMatch[2]));
+        if (to) {
+          const applied = convertChoice[seriesTmdbId!] ?? info.numbering === 'target';
+          seasonChange = { from: epCode(Number(epMatch[1]), Number(epMatch[2])), to: epCode(to.season, to.episode), applied };
+          if (applied) {
+            name = name.replace(epMatch[0], seasonChange.to);
+            seasonNum = to.season;
+          }
+        }
+      }
+
       let targetPath = '';
       if (libItem) {
         targetPath = libItem.folderName;
         if (selectedRemote.mediaType === 'series' && seasonNum !== null) {
           // Find existing season folder
-          const seasonFolder = libItem.seasons?.find(s => s.match(new RegExp(`Season\\s*0?${seasonNum}`, 'i'))) || `Season ${seasonNum.toString().padStart(2, '0')}`;
+          const seasonFolder = libItem.seasons?.find(s => s.match(new RegExp(`Season\\s*0?${seasonNum}(?!\\d)`, 'i'))) || `Season ${seasonNum.toString().padStart(2, '0')}`;
           targetPath += `/${seasonFolder}/${name}`;
         } else {
           targetPath += `/${name}`;
@@ -306,6 +357,9 @@ export function UploadModal({ files, onClose, tmdbApiKeySet }: UploadModalProps)
         matchType,
         seriesTitle: originalTitle, // keep original generic title for dict key
         providerId: manualIdStr || '',
+        tmdbId: kind === 'episode' && /^\d+$/.test(seriesTmdbId || '') ? seriesTmdbId : undefined,
+        folderName: libItem?.folderName,
+        seasonChange,
         kind,
         mediaMismatch,
         selected: !mediaMismatch,
@@ -333,7 +387,7 @@ export function UploadModal({ files, onClose, tmdbApiKeySet }: UploadModalProps)
             return nm;
         });
     });
-  }, [files, library, selectedRemote, manualIds, customPaths]);
+  }, [files, library, selectedRemote, manualIds, customPaths, seasonInfo, convertChoice]);
 
   // Look the TMDB ID up automatically for files that carry none: search by title, take a hit
   // that clearly matches (title + year) and apply just the ID; weaker hits are offered as a suggestion.
@@ -378,6 +432,102 @@ export function UploadModal({ files, onClose, tmdbApiKeySet }: UploadModalProps)
       }
     })();
   }, [matches, manualIds, tmdbApiKeySet, selectedRemote, isUploading]);
+
+  // Check the season numbering once per identified series, before anything is uploaded.
+  const checksSeasons = tmdbApiKeySet && selectedRemote?.mediaType === 'series';
+  useEffect(() => {
+    if (!checksSeasons || !selectedRemote || isScanning || isUploading) return;
+    const open = new Map<string, MatchResult>();
+    for (const m of matches) if (m.tmdbId && !seasonInfo[m.tmdbId]) open.set(m.tmdbId, m);
+    if (open.size === 0) return;
+    const remoteId = selectedRemote.id;
+    // Short delay: while an ID is being typed, every digit would be a series of its own.
+    const timer = setTimeout(() => {
+      setSeasonInfo(prev => {
+        const next = { ...prev };
+        for (const id of open.keys()) next[id] = 'pending';
+        return next;
+      });
+      open.forEach(async (m, tmdbId) => {
+        let result: SeasonInfo | 'failed' = 'failed';
+        try {
+          const res = await fetch(`/api/remotes/${remoteId}/season-map`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ tmdbId, title: m.seriesTitle, folderName: m.folderName }),
+          });
+          if (res.ok) result = await res.json();
+        } catch { /* stays 'failed' */ }
+        // Ignore a late answer for a server that is no longer selected.
+        if (alive.current && currentRemote.current === remoteId) setSeasonInfo(prev => ({ ...prev, [tmdbId]: result }));
+      });
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [matches, seasonInfo, selectedRemote, isScanning, isUploading, checksSeasons]);
+
+  // No upload before the answer is in, otherwise files would go up under the wrong number.
+  const seasonsPending = checksSeasons && matches.some(m =>
+    m.selected && m.status === 'pending' && m.tmdbId && (!seasonInfo[m.tmdbId] || seasonInfo[m.tmdbId] === 'pending'));
+
+  // Is the episode / movie on the server already? Looks at every library folder of the same title.
+  const checksExisting = selectedRemote && selectedRemote.mediaType !== 'music' && scanned?.id === selectedRemoteId;
+  const foldersFor = (m: MatchResult): string[] => {
+    const wanted = titleOfPath(m.targetPath);
+    const folders = library.filter(item => compareTitles(wanted, item)).map(item => item.folderName);
+    return m.kind === 'movie' ? ['', ...folders] : folders;   // '' = movies lying loose in the library root
+  };
+  const checkable = (m: MatchResult) => m.kind !== 'music' && !m.mediaMismatch;
+
+  useEffect(() => {
+    if (!checksExisting || !scanned?.ok || isUploading) return;
+    const remoteId = selectedRemoteId;
+    const wanted = new Set<string>();
+    for (const m of matches) {
+      if (!checkable(m)) continue;
+      foldersFor(m).forEach(f => wanted.add(f));
+    }
+    const open = [...wanted].filter(f => !videos[`${remoteId}|${f}`]);
+    if (open.length === 0) return;
+    const store = (value: (folder: string) => VideoFile[] | 'pending' | 'failed') =>
+      setVideos(prev => ({ ...prev, ...Object.fromEntries(open.map(f => [`${remoteId}|${f}`, value(f)])) }));
+    store(() => 'pending');
+    (async () => {
+      let data: Record<string, VideoFile[]> = {};
+      try {
+        const res = await fetch(`/api/remotes/${remoteId}/videos`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ folders: open }),
+        });
+        if (res.ok) data = await res.json();
+      } catch { /* stays 'failed' */ }
+      if (alive.current && currentRemote.current === remoteId) store(f => data[f] || 'failed');
+    })();
+  }, [matches, library, videos, scanned, selectedRemoteId, checksExisting, isUploading]);
+
+  const existing = useMemo(() => {
+    const result: Record<string, ExistingState | { state: 'checking' }> = {};
+    if (!selectedRemote || selectedRemote.mediaType === 'music') return result;
+    for (const m of matches) {
+      if (!checkable(m)) continue;
+      const season = m.tmdbId ? seasonInfo[m.tmdbId] : undefined;
+      // The target number is only final once the title and its season numbering are known.
+      const undecided = !checksExisting || (m.seriesTitle && autoLookup[m.seriesTitle] === 'pending')
+        || (checksSeasons && m.tmdbId && (!season || season === 'pending'));
+      if (undecided) { result[m.fileId] = { state: 'checking' }; continue; }
+      if (!scanned?.ok) { result[m.fileId] = { state: 'unknown' }; continue; }
+      const lists = foldersFor(m).map(f => videos[`${selectedRemoteId}|${f}`]);
+      if (lists.some(l => l === 'failed')) result[m.fileId] = { state: 'unknown' };
+      else if (lists.some(l => !l || l === 'pending')) result[m.fileId] = { state: 'checking' };
+      else result[m.fileId] = findExisting(m.targetPath, m.kind as 'episode' | 'movie', (lists as VideoFile[][]).flat());
+    }
+    return result;
+  }, [matches, library, videos, scanned, selectedRemote, selectedRemoteId, checksExisting, checksSeasons, seasonInfo, autoLookup]);
+
+  const pendingStates = matches.filter(m => m.status === 'pending').map(m => existing[m.fileId]?.state);
+  const countState = (s: string) => pendingStates.filter(x => x === s).length;
+  const existsCount = countState('exists');
+  const isExisting = (m: MatchResult) => m.status === 'pending' && existing[m.fileId]?.state === 'exists';
 
   const mismatchCount = matches.filter(m => m.mediaMismatch).length;
 
@@ -609,6 +759,34 @@ export function UploadModal({ files, onClose, tmdbApiKeySet }: UploadModalProps)
           </div>
         )}
 
+        {pendingStates.some(Boolean) && (
+          <div className="px-6 py-3 border-b border-gray-200 dark:border-gray-800 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-gray-700 dark:text-gray-300">
+            {countState('checking') > 0 ? (
+              <span className="flex items-center gap-2">
+                <RefreshCw className="w-4 h-4 text-primary-500 animate-spin" />
+                {t('upload.existsChecking')}
+              </span>
+            ) : (
+              <>
+                <span className={existsCount > 0 ? 'font-semibold text-amber-700 dark:text-amber-400' : ''}>{t('upload.existsCount', { count: existsCount })}</span>
+                <span>{t('upload.missingCount', { count: countState('missing') })}</span>
+                {countState('partial') > 0 && <span>{t('upload.partialCount', { count: countState('partial') })}</span>}
+                {countState('maybe') > 0 && <span className="text-amber-700 dark:text-amber-400">{t('upload.maybeCount', { count: countState('maybe') })}</span>}
+                {countState('unknown') > 0 && <span>{t('upload.unknownCount', { count: countState('unknown') })}</span>}
+                {matches.some(m => m.selected && isExisting(m)) && (
+                  <button
+                    onClick={() => setMatches(prev => prev.map(m => isExisting(m) ? { ...m, selected: false } : m))}
+                    disabled={isUploading}
+                    className="underline hover:text-primary-600 dark:hover:text-primary-400 disabled:opacity-50"
+                  >
+                    {t('upload.deselectExisting')}
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
         <div className="flex-1 overflow-y-auto p-0">
           <table className="w-full text-left border-collapse text-sm">
             <thead className="bg-gray-100 dark:bg-gray-800 sticky top-0 z-10 shadow-sm">
@@ -624,7 +802,7 @@ export function UploadModal({ files, onClose, tmdbApiKeySet }: UploadModalProps)
                 </th>
                 <th className="p-3 font-medium text-gray-600 dark:text-gray-300">{t('upload.localFile')}</th>
                 <th className="p-3 font-medium text-gray-600 dark:text-gray-300 w-1/2">{t('upload.targetPath')}</th>
-                <th className="p-3 font-medium text-gray-600 dark:text-gray-300 w-24 text-center">{t('upload.status')}</th>
+                <th className="p-3 font-medium text-gray-600 dark:text-gray-300 w-32 text-center">{t('upload.status')}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-200 dark:divide-gray-800">
@@ -720,6 +898,35 @@ export function UploadModal({ files, onClose, tmdbApiKeySet }: UploadModalProps)
                         </div>
                       );
                     })()}
+                    {match.tmdbId && match.status === 'pending' && seasonInfo[match.tmdbId] === 'pending' && (
+                      <div className="mb-2 text-xs flex items-center gap-2 text-gray-600 dark:text-gray-400">
+                        <RefreshCw className="w-3.5 h-3.5 text-primary-500 animate-spin" />
+                        <span>{t('upload.seasonChecking')}</span>
+                      </div>
+                    )}
+                    {match.tmdbId && match.status === 'pending' && seasonInfo[match.tmdbId] === 'failed' && (
+                      <div className="mb-2 text-xs flex items-center gap-2 text-amber-600 dark:text-amber-400">
+                        <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0" />
+                        <span>{t('upload.seasonFailed')}</span>
+                      </div>
+                    )}
+                    {match.seasonChange && match.status === 'pending' && !customPaths[match.fileId] && (
+                      <div className="mb-2 text-xs flex flex-wrap items-center gap-2 text-gray-600 dark:text-gray-400">
+                        <span className="px-1.5 py-0.5 rounded bg-primary-100 text-primary-800 dark:bg-primary-900/30 dark:text-primary-300 font-medium">{t('upload.seasonBadge')}</span>
+                        <span>
+                          {match.seasonChange.applied
+                            ? t('upload.seasonConverted', { from: match.seasonChange.from, to: match.seasonChange.to })
+                            : t('upload.seasonKept', { from: match.seasonChange.from, to: match.seasonChange.to })}
+                        </span>
+                        <button
+                          onClick={() => setConvertChoice(prev => ({ ...prev, [match.tmdbId!]: !match.seasonChange!.applied }))}
+                          disabled={isUploading}
+                          className="underline hover:text-primary-600 dark:hover:text-primary-400 disabled:opacity-50"
+                        >
+                          {match.seasonChange.applied ? t('upload.seasonUndo') : t('upload.seasonApply')}
+                        </button>
+                      </div>
+                    )}
                     {match.status === 'pending' || match.status === 'error' ? (
                       <input 
                         type="text" 
@@ -736,6 +943,16 @@ export function UploadModal({ files, onClose, tmdbApiKeySet }: UploadModalProps)
                       </div>
                     )}
                     
+                    {match.status === 'pending' && (() => {
+                      const hit = existing[match.fileId];
+                      if (!hit || !('files' in hit)) return null;
+                      return (
+                        <div className="mt-1 text-xs text-amber-700 dark:text-amber-400 break-all">
+                          {hit.state === 'maybe' ? t('upload.maybeHint') : t('upload.onServer')}
+                          {hit.files.map(f => <div key={f.path} className="font-mono">{f.path} ({formatSize(f.size)})</div>)}
+                        </div>
+                      );
+                    })()}
                     {match.status === 'conflict' && (
                       <div className="mt-2 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-700 rounded p-2 flex items-center justify-between">
                         <div className="flex items-center gap-2 text-amber-800 dark:text-amber-400 text-xs font-medium">
@@ -761,7 +978,18 @@ export function UploadModal({ files, onClose, tmdbApiKeySet }: UploadModalProps)
                   <td className="p-3 text-center align-top">
                     {match.status === 'success' && <CheckCircle className="w-5 h-5 text-green-500 mx-auto" />}
                     {match.status === 'skipped' && <span className="text-gray-400 text-xs font-medium uppercase">{t('upload.skipped')}</span>}
-                    {match.status === 'pending' && <span className="text-gray-400">-</span>}
+                    {match.status === 'pending' && (() => {
+                      const badge = 'text-xs font-medium px-1.5 py-0.5 rounded whitespace-nowrap ';
+                      switch (existing[match.fileId]?.state) {
+                        case 'checking': return <RefreshCw className="w-4 h-4 text-primary-500 animate-spin mx-auto" />;
+                        case 'exists': return <span className={badge + 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'}>{t('upload.exists')}</span>;
+                        case 'partial': return <span className={badge + 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300'}>{t('upload.partial')}</span>;
+                        case 'maybe': return <span className={badge + 'bg-yellow-100 text-yellow-800 dark:bg-yellow-900/30 dark:text-yellow-300'}>{t('upload.maybe')}</span>;
+                        case 'missing': return <span className={badge + 'bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-300'}>{t('upload.missing')}</span>;
+                        case 'unknown': return <span className={badge + 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-400'} title={t('upload.unknownHint')}>{t('upload.unknown')}</span>;
+                        default: return <span className="text-gray-400">-</span>;
+                      }
+                    })()}
                     {match.status === 'error' && <X className="w-5 h-5 text-red-500 mx-auto" />}
                     {match.status === 'uploading' && (
                       <div className="w-full bg-gray-200 dark:bg-gray-700 rounded-full h-2.5 mt-1.5 overflow-hidden">
@@ -804,7 +1032,7 @@ export function UploadModal({ files, onClose, tmdbApiKeySet }: UploadModalProps)
             
             <button 
               onClick={handleUpload}
-              disabled={isUploading || isScanning || matches.filter(m => m.selected && m.status === 'pending' || m.status === 'error').length === 0}
+              disabled={isUploading || isScanning || seasonsPending || matches.filter(m => m.selected && m.status === 'pending' || m.status === 'error').length === 0}
               className="flex items-center gap-2 px-6 py-2 bg-primary-500 text-white font-medium hover:bg-primary-600 rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
             >
               {isUploading ? (
